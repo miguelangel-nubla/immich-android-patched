@@ -1,0 +1,276 @@
+diff --git a/mobile/lib/infrastructure/repositories/network.repository.dart b/mobile/lib/infrastructure/repositories/network.repository.dart
+index 87329de..3fadca7 100644
+--- a/mobile/lib/infrastructure/repositories/network.repository.dart
++++ b/mobile/lib/infrastructure/repositories/network.repository.dart
+@@ -4,6 +4,8 @@ import 'dart:io';
+ import 'package:cupertino_http/cupertino_http.dart';
+ import 'package:flutter/foundation.dart';
+ import 'package:http/http.dart' as http;
++import 'package:immich_mobile/domain/models/store.model.dart';
++import 'package:immich_mobile/entities/store.entity.dart';
+ import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
+ import 'package:ok_http/ok_http.dart';
+ import 'package:web_socket/web_socket.dart';
+@@ -57,8 +59,62 @@ class NetworkRepository {
+   /// On Android: Uses SharedHttpClientManager's OkHttpClient.
+   ///
+   /// Must call [init] before using this method.
+-  static http.Client get client => _client!;
++  static http.Client get client => ReadOnlyGuardClient(_client!);
+ 
+   @visibleForTesting
+   static set client(http.Client client) => _client = client;
+ }
++
++/// Refuses the requests that change something on the server while the read-only mode is on, whatever part of the
++/// app sends them. Reading, sync bookkeeping, login and the backup upload stay allowed.
++class ReadOnlyGuardClient extends http.BaseClient {
++  final http.Client _inner;
++
++  ReadOnlyGuardClient(this._inner);
++
++  static final _allowed = <(String?, RegExp)>[
++    (null, RegExp(r'^/sync/')),
++    (null, RegExp(r'^/search/')),
++    (null, RegExp(r'^/tags/assets/search$')),
++    (null, RegExp(r'^/download/')),
++    (null, RegExp(r'^/assets/[^/]+/video/stream/')),
++    (null, RegExp(r'^/auth/(login|validateToken|exchange|code|session/lock|session/unlock)$')),
++    (null, RegExp(r'^/oauth/(authorize|callback)$')),
++    (null, RegExp(r'^/passkeys/authentication/')),
++    ('POST', RegExp(r'^/assets/bulk-upload-check$')),
++    ('POST', RegExp(r'^/assets$')),
++    (null, RegExp(r'^/uploads(/|$)')),
++  ];
++
++  static bool isAllowed(String method, String path) {
++    final verb = method.toUpperCase();
++    if (verb == 'GET' || verb == 'HEAD' || verb == 'OPTIONS') {
++      return true;
++    }
++
++    final start = path.indexOf('/api/');
++    final apiPath = start < 0 ? path : path.substring(start + 4);
++    return _allowed.any((rule) => (rule.$1 == null || rule.$1 == verb) && rule.$2.hasMatch(apiPath));
++  }
++
++  static bool get _isReadonly {
++    try {
++      return Store.get(StoreKey.readonlyModeEnabled, false);
++    } catch (_) {
++      // The store is not loaded in every isolate; only the app itself takes user actions.
++      return false;
++    }
++  }
++
++  @override
++  Future<http.StreamedResponse> send(http.BaseRequest request) async {
++    if (_isReadonly && !isAllowed(request.method, request.url.path)) {
++      throw http.ClientException('Refused: the read-only mode is on', request.url);
++    }
++
++    return _inner.send(request);
++  }
++
++  @override
++  void close() => _inner.close();
++}
+diff --git a/mobile/lib/presentation/widgets/asset_viewer/asset_page.widget.dart b/mobile/lib/presentation/widgets/asset_viewer/asset_page.widget.dart
+index 74927da..12e5916 100644
+--- a/mobile/lib/presentation/widgets/asset_viewer/asset_page.widget.dart
++++ b/mobile/lib/presentation/widgets/asset_viewer/asset_page.widget.dart
+@@ -21,6 +21,7 @@ import 'package:immich_mobile/presentation/widgets/images/progressive_image.widg
+ import 'package:immich_mobile/presentation/widgets/images/thumbnail.widget.dart';
+ import 'package:immich_mobile/providers/asset_viewer/asset_viewer.provider.dart';
+ import 'package:immich_mobile/providers/asset_viewer/is_motion_video_playing.provider.dart';
++import 'package:immich_mobile/providers/infrastructure/readonly_mode.provider.dart';
+ import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
+ import 'package:immich_mobile/providers/infrastructure/timeline.provider.dart';
+ import 'package:immich_mobile/providers/view_intent/view_intent_file_path.provider.dart';
+@@ -521,7 +522,10 @@ class _AssetPageState extends ConsumerState<AssetPage> {
+                           opacity: _showingDetails ? 1.0 : 0.0,
+                           duration: Durations.short2,
+                           child: _showingDetails
+-                              ? AssetDetails(asset: displayAsset, minHeight: viewportHeight - snapTarget)
++                              ? AbsorbPointer(
++                                  absorbing: ref.watch(readonlyModeProvider),
++                                  child: AssetDetails(asset: displayAsset, minHeight: viewportHeight - snapTarget),
++                                )
+                               : SizedBox(height: viewportHeight - snapTarget),
+                         ),
+                       ),
+diff --git a/mobile/lib/presentation/widgets/timeline/timeline.widget.dart b/mobile/lib/presentation/widgets/timeline/timeline.widget.dart
+index 21b9d59..7db5c44 100644
+--- a/mobile/lib/presentation/widgets/timeline/timeline.widget.dart
++++ b/mobile/lib/presentation/widgets/timeline/timeline.widget.dart
+@@ -106,10 +106,10 @@ class _AlwaysReadOnlyNotifier extends ReadOnlyModeNotifier {
+   bool build() => true;
+ 
+   @override
+-  void setReadonlyMode(bool value) {}
++  Future<bool> setReadonlyMode(bool isEnabled) async => false;
+ 
+   @override
+-  void toggleReadonlyMode() {}
++  Future<bool> toggleReadonlyMode() async => false;
+ }
+ 
+ class _SliverTimeline extends ConsumerStatefulWidget {
+diff --git a/mobile/lib/providers/infrastructure/readonly_mode.provider.dart b/mobile/lib/providers/infrastructure/readonly_mode.provider.dart
+index be94a8a..e30a429 100644
+--- a/mobile/lib/providers/infrastructure/readonly_mode.provider.dart
++++ b/mobile/lib/providers/infrastructure/readonly_mode.provider.dart
+@@ -1,10 +1,13 @@
+ import 'dart:async';
+ 
++import 'package:flutter/services.dart';
+ import 'package:hooks_riverpod/hooks_riverpod.dart';
+ import 'package:immich_mobile/providers/app_settings.provider.dart';
+ import 'package:immich_mobile/providers/auth.provider.dart';
+ import 'package:immich_mobile/routing/router.dart';
+ import 'package:immich_mobile/services/app_settings.service.dart';
++import 'package:immich_mobile/services/local_auth.service.dart';
++import 'package:local_auth/error_codes.dart' as auth_error;
+ 
+ class ReadOnlyModeNotifier extends Notifier<bool> {
+   late AppSettingsService _appSettingService;
+@@ -16,7 +19,15 @@ class ReadOnlyModeNotifier extends Notifier<bool> {
+     return readonlyMode;
+   }
+ 
+-  void setMode(bool value) {
++  /// Returns whether the mode is now [value]. Leaving the mode takes the device unlock (fingerprint, PIN or pattern).
++  Future<bool> setMode(bool value) async {
++    if (value == state) {
++      return true;
++    }
++    if (!value && !await _confirmDeviceOwner()) {
++      return false;
++    }
++
+     final isLoggedIn = ref.read(authProvider).isAuthenticated;
+     unawaited(_appSettingService.setSetting(AppSettingsEnum.readonlyModeEnabled, value));
+     state = value;
+@@ -24,17 +35,24 @@ class ReadOnlyModeNotifier extends Notifier<bool> {
+     if (value && isLoggedIn) {
+       unawaited(ref.read(appRouterProvider).navigate(const MainTimelineRoute()));
+     }
+-  }
+ 
+-  void setReadonlyMode(bool isEnabled) {
+-    state = isEnabled;
+-    setMode(state);
++    return true;
+   }
+ 
+-  void toggleReadonlyMode() {
+-    state = !state;
+-    setMode(state);
++  Future<bool> _confirmDeviceOwner() async {
++    try {
++      return await ref.read(localAuthServiceProvider).authenticate();
++    } on PlatformException catch (error) {
++      // A device without a screen lock cannot ask; refusing would leave no way out of the mode.
++      return const {auth_error.notAvailable, auth_error.notEnrolled, auth_error.passcodeNotSet}.contains(error.code);
++    } catch (_) {
++      return false;
++    }
+   }
++
++  Future<bool> setReadonlyMode(bool isEnabled) => setMode(isEnabled);
++
++  Future<bool> toggleReadonlyMode() => setMode(!state);
+ }
+ 
+ final readonlyModeProvider = NotifierProvider<ReadOnlyModeNotifier, bool>(() => ReadOnlyModeNotifier());
+diff --git a/mobile/lib/widgets/common/app_bar_dialog/app_bar_dialog.dart b/mobile/lib/widgets/common/app_bar_dialog/app_bar_dialog.dart
+index 1d91453..7894aec 100644
+--- a/mobile/lib/widgets/common/app_bar_dialog/app_bar_dialog.dart
++++ b/mobile/lib/widgets/common/app_bar_dialog/app_bar_dialog.dart
+@@ -309,10 +309,12 @@ class ImmichAppBarDialog extends HookConsumerWidget {
+                   ),
+                 ),
+                 if (isReadonlyModeEnabled) buildReadonlyMessage(),
+-                buildAppLogButton(),
+-                buildFreeUpSpaceButton(),
+-                buildSettingButton(),
+-                buildSignOutButton(),
++                if (!isReadonlyModeEnabled) ...[
++                  buildAppLogButton(),
++                  buildFreeUpSpaceButton(),
++                  buildSettingButton(),
++                  buildSignOutButton(),
++                ],
+                 buildFooter(),
+               ],
+             ),
+diff --git a/mobile/lib/widgets/common/app_bar_dialog/app_bar_profile_info.dart b/mobile/lib/widgets/common/app_bar_dialog/app_bar_profile_info.dart
+index 3c767f6..c51c76b 100644
+--- a/mobile/lib/widgets/common/app_bar_dialog/app_bar_profile_info.dart
++++ b/mobile/lib/widgets/common/app_bar_dialog/app_bar_profile_info.dart
+@@ -60,9 +60,12 @@ class AppBarProfileInfoBox extends HookConsumerWidget {
+       }
+     }
+ 
+-    void toggleReadonlyMode() {
++    Future<void> toggleReadonlyMode() async {
+       final isReadonlyModeEnabled = ref.read(readonlyModeProvider);
+-      ref.read(readonlyModeProvider.notifier).toggleReadonlyMode();
++      final changed = await ref.read(readonlyModeProvider.notifier).toggleReadonlyMode();
++      if (!changed || !context.mounted) {
++        return;
++      }
+ 
+       context.scaffoldMessenger.showSnackBar(
+         SnackBar(
+@@ -78,7 +81,7 @@ class AppBarProfileInfoBox extends HookConsumerWidget {
+     return ListTile(
+       minLeadingWidth: 50,
+       leading: GestureDetector(
+-        onTap: pickUserProfileImage,
++        onTap: isReadonlyModeEnabled ? null : pickUserProfileImage,
+         onLongPress: toggleReadonlyMode,
+         child: Stack(
+           clipBehavior: Clip.none,
+diff --git a/mobile/lib/widgets/common/immich_sliver_app_bar.dart b/mobile/lib/widgets/common/immich_sliver_app_bar.dart
+index 57ca74e..1cc6b0f 100644
+--- a/mobile/lib/widgets/common/immich_sliver_app_bar.dart
++++ b/mobile/lib/widgets/common/immich_sliver_app_bar.dart
+@@ -112,9 +112,12 @@ class _ProfileIndicator extends ConsumerWidget {
+     // TODO: remove this when update Flutter version newer than 3.35.7
+     final isIpad = defaultTargetPlatform == TargetPlatform.iOS && !context.isMobile;
+ 
+-    void toggleReadonlyMode() {
++    Future<void> toggleReadonlyMode() async {
+       final isReadonlyModeEnabled = ref.read(readonlyModeProvider);
+-      ref.read(readonlyModeProvider.notifier).toggleReadonlyMode();
++      final changed = await ref.read(readonlyModeProvider.notifier).toggleReadonlyMode();
++      if (!changed || !context.mounted) {
++        return;
++      }
+ 
+       context.scaffoldMessenger.showSnackBar(
+         SnackBar(
+diff --git a/mobile/lib/widgets/settings/advanced_settings.dart b/mobile/lib/widgets/settings/advanced_settings.dart
+index 11f2dc6..8bef9a0 100644
+--- a/mobile/lib/widgets/settings/advanced_settings.dart
++++ b/mobile/lib/widgets/settings/advanced_settings.dart
+@@ -120,9 +120,15 @@ class AdvancedSettings extends HookConsumerWidget {
+         valueNotifier: readonlyModeEnabled,
+         title: context.t.advanced_settings_readonly_mode_title,
+         subtitle: context.t.advanced_settings_readonly_mode_subtitle,
+-        onChanged: (value) {
+-          readonlyModeEnabled.value = value;
+-          ref.read(readonlyModeProvider.notifier).setReadonlyMode(value);
++        onChanged: (value) async {
++          final changed = await ref.read(readonlyModeProvider.notifier).setReadonlyMode(value);
++          if (!changed) {
++            readonlyModeEnabled.value = !value;
++            return;
++          }
++          if (!context.mounted) {
++            return;
++          }
+           context.scaffoldMessenger.showSnackBar(
+             SnackBar(
+               duration: const Duration(seconds: 2),

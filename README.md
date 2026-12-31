@@ -6,7 +6,7 @@ Unofficial builds of the [Immich](https://github.com/immich-app/immich) Android 
 
 | Patch | What it does |
 | --- | --- |
-| `0001-viewer-delete-in-menu-with-confirm` | The delete button is gone from the bottom bar of the photo viewer. Delete lives in the ⋮ menu and asks for confirmation, so a stray touch no longer trashes a photo. |
+| `0001-lockdown-read-only-mode` | Turns Immich's own read-only mode into a lockdown that is safe to hand to a child. Leaving the mode asks for the device unlock (fingerprint, PIN or pattern). While it is on, the profile dialog offers no settings, sign out, logs or free up space, the details sheet of a photo can be read but not edited, and every request that would change something on the server is refused at the network layer, whichever screen sends it. Viewing, sync and the backup upload keep working. Enter and leave it with a long press on the avatar in the timeline. |
 
 ## How it works
 
@@ -30,7 +30,7 @@ Signing certificate SHA-256: see `signing-cert.sha256`. The workflow refuses to 
 git clone https://github.com/immich-app/immich && cd immich
 git checkout <new tag>
 git apply --3way ../immich-android-patched/patches/0001-*.patch   # fix conflicts
-git diff > ../immich-android-patched/patches/0001-viewer-delete-in-menu-with-confirm.patch
+git diff > ../immich-android-patched/patches/0001-lockdown-read-only-mode.patch
 ```
 
 ## License
