@@ -193,7 +193,8 @@ jobs:
           set -euo pipefail
           apk=upstream/mobile/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          got=$("$apksigner" verify --print-certs "$apk" | awk '/Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          "$apksigner" verify --print-certs "$apk" | tee certs.txt
+          got=$(awk '/certificate SHA-256 digest:/ {print $NF; exit}' certs.txt)
           want=$(cat patched/signing-cert.sha256)
           echo "signed by $got"
           [ "$got" = "$want" ] || { echo "::error::APK is signed by $got, expected $want"; exit 1; }
